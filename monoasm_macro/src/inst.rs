@@ -116,6 +116,22 @@ pub enum Inst {
     Sqrtpd(Xmm, XmOperand),
     Sqrtsd(Xmm, XmOperand),
 
+    // AVX (VEX-encoded). The scalar/packed double forms take an extra
+    // source register (`vaddsd dst, src1, src2/m64`), so `dst` need not
+    // alias the first source.
+    Vmovq(MovOperand, MovOperand),
+    Vmovsd(XmOperand, XmOperand),
+    /// Register-to-register or load (`Load`) / store (`Store`) of a whole
+    /// xmm register: vmovaps / vmovapd / vmovups / vmovupd.
+    VexMov(VexOp, VexOp, XmOperand, XmOperand),
+    VexRvm(VexOp, Xmm, Xmm, XmOperand),
+    VexRvmi(VexOp, Xmm, Xmm, XmOperand, ImmOperand),
+    VexRm(VexOp, Xmm, XmOperand),
+    VexRmi(VexOp, Xmm, XmOperand, ImmOperand),
+    Vcvtsi2sdq(Xmm, Xmm, RmOperand),
+    Vcvttsd2siq(Register, XmOperand),
+    Vzeroupper,
+
     Pushq(RmOperand),
     Popq(RmOperand),
 
@@ -132,6 +148,33 @@ pub enum Inst {
     Popcnt(OperandSize, Register, RmOperand),
 
     Int3,
+}
+
+///----------------------------------------------------------------------
+///
+///  Encoding of a VEX (AVX) instruction other than its operands.
+///
+///----------------------------------------------------------------------
+#[derive(Clone, Copy, Debug)]
+pub struct VexOp {
+    /// Implied mandatory prefix: 0 = none, 1 = 66, 2 = F3, 3 = F2.
+    pub pp: u8,
+    /// Opcode map: 1 = 0F, 2 = 0F 38, 3 = 0F 3A.
+    pub map: u8,
+    /// VEX.W.
+    pub w: bool,
+    pub op: u8,
+}
+
+impl VexOp {
+    pub const fn new(pp: u8, map: u8, op: u8) -> Self {
+        Self {
+            pp,
+            map,
+            w: false,
+            op,
+        }
+    }
 }
 
 ///----------------------------------------------------------------------
@@ -239,6 +282,64 @@ impl Parse for Inst {
                     Ok(Inst::$inst(op1, op2, op3))
                 }
             )
+        }
+
+        macro_rules! parse_vex {
+            ($inst: ident, $pp: expr, $map: expr, $op: expr) => {{
+                let op = VexOp::new($pp, $map, $op);
+                parse_vex!(@ $inst, op)
+            }};
+            (@ VexRvm, $op: ident) => {{
+                let op1 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op2 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op3 = input.parse()?;
+                input.parse::<Token![;]>()?;
+                Ok(Inst::VexRvm($op, op1, op2, op3))
+            }};
+            (@ VexRvmi, $op: ident) => {{
+                let op1 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op2 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op3 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op4 = input.parse()?;
+                input.parse::<Token![;]>()?;
+                Ok(Inst::VexRvmi($op, op1, op2, op3, op4))
+            }};
+            (@ VexRm, $op: ident) => {{
+                let op1 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op2 = input.parse()?;
+                input.parse::<Token![;]>()?;
+                Ok(Inst::VexRm($op, op1, op2))
+            }};
+            (@ VexRmi, $op: ident) => {{
+                let op1 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op2 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op3 = input.parse()?;
+                input.parse::<Token![;]>()?;
+                Ok(Inst::VexRmi($op, op1, op2, op3))
+            }};
+        }
+
+        macro_rules! parse_vex_mov {
+            (($lpp: expr, $lmap: expr, $lop: expr), ($spp: expr, $smap: expr, $sop: expr)) => {{
+                let op1 = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let op2 = input.parse()?;
+                input.parse::<Token![;]>()?;
+                Ok(Inst::VexMov(
+                    VexOp::new($lpp, $lmap, $lop),
+                    VexOp::new($spp, $smap, $sop),
+                    op1,
+                    op2,
+                ))
+            }};
         }
 
         macro_rules! parse_2op {
@@ -407,6 +508,41 @@ impl Parse for Inst {
                 "cvttsd2siq" => parse_2op!(Cvttsd2siq),
                 "sqrtpd" => parse_2op!(Sqrtpd),
                 "sqrtsd" => parse_2op!(Sqrtsd),
+
+                "vmovq" => parse_2op!(Vmovq),
+                "vmovsd" => parse_2op!(Vmovsd),
+                // load form, store form
+                "vmovaps" => parse_vex_mov!((0, 1, 0x28), (0, 1, 0x29)),
+                "vmovapd" => parse_vex_mov!((1, 1, 0x28), (1, 1, 0x29)),
+                "vmovups" => parse_vex_mov!((0, 1, 0x10), (0, 1, 0x11)),
+                "vmovupd" => parse_vex_mov!((1, 1, 0x10), (1, 1, 0x11)),
+
+                "vaddsd" => parse_vex!(VexRvm, 3, 1, 0x58),
+                "vsubsd" => parse_vex!(VexRvm, 3, 1, 0x5c),
+                "vmulsd" => parse_vex!(VexRvm, 3, 1, 0x59),
+                "vdivsd" => parse_vex!(VexRvm, 3, 1, 0x5e),
+                "vminsd" => parse_vex!(VexRvm, 3, 1, 0x5d),
+                "vmaxsd" => parse_vex!(VexRvm, 3, 1, 0x5f),
+                "vsqrtsd" => parse_vex!(VexRvm, 3, 1, 0x51),
+                "vaddpd" => parse_vex!(VexRvm, 1, 1, 0x58),
+                "vsubpd" => parse_vex!(VexRvm, 1, 1, 0x5c),
+                "vmulpd" => parse_vex!(VexRvm, 1, 1, 0x59),
+                "vdivpd" => parse_vex!(VexRvm, 1, 1, 0x5e),
+                "vandpd" => parse_vex!(VexRvm, 1, 1, 0x54),
+                "vandnpd" => parse_vex!(VexRvm, 1, 1, 0x55),
+                "vorpd" => parse_vex!(VexRvm, 1, 1, 0x56),
+                "vxorpd" => parse_vex!(VexRvm, 1, 1, 0x57),
+                "vandps" => parse_vex!(VexRvm, 0, 1, 0x54),
+                "vorps" => parse_vex!(VexRvm, 0, 1, 0x56),
+                "vxorps" => parse_vex!(VexRvm, 0, 1, 0x57),
+                "vroundsd" => parse_vex!(VexRvmi, 1, 3, 0x0b),
+                "vucomisd" => parse_vex!(VexRm, 1, 1, 0x2e),
+                "vcomisd" => parse_vex!(VexRm, 1, 1, 0x2f),
+                "vsqrtpd" => parse_vex!(VexRm, 1, 1, 0x51),
+                "vroundpd" => parse_vex!(VexRmi, 1, 3, 0x09),
+                "vcvtsi2sdq" => parse_3op!(Vcvtsi2sdq),
+                "vcvttsd2siq" => parse_2op!(Vcvttsd2siq),
+                "vzeroupper" => parse_0op!(Vzeroupper),
 
                 "pushq" => parse_1op!(Pushq),
                 "popq" => parse_1op!(Popq),

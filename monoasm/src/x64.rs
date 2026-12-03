@@ -225,10 +225,47 @@ enum ModRM {
     Digit(u8),
 }
 
+#[derive(Clone, Copy)]
 enum Rex {
     REXW,
     None,
     Byte,
+    /// A VEX prefix (AVX) in place of the legacy mandatory prefix, REX and
+    /// escape bytes. See [`JitMemory::enc_vex`].
+    Vex(Vex),
+}
+
+/// The fields of a VEX prefix other than R/X/B, which come from the operands.
+#[derive(Clone, Copy)]
+struct Vex {
+    /// Implied mandatory prefix: 0 = none, 1 = 66, 2 = F3, 3 = F2.
+    pp: u8,
+    /// Implied escape: 1 = 0F, 2 = 0F 38, 3 = 0F 3A.
+    map: u8,
+    /// VEX.W (REX.W's counterpart, e.g. a 64-bit GPR operand).
+    w: bool,
+    /// VEX.L: false = 128-bit (or scalar), true = 256-bit.
+    l: bool,
+    /// The extra source register (VEX.vvvv); register 0 when unused, which
+    /// encodes as the required 1111b.
+    vvvv: Reg,
+}
+
+/// Mandatory prefix of a VEX-encoded instruction (`VEX.pp`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum VexPrefix {
+    None = 0,
+    P66 = 1,
+    PF3 = 2,
+    PF2 = 3,
+}
+
+/// Opcode map of a VEX-encoded instruction (`VEX.mmmmm`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum VexMap {
+    M0F = 1,
+    M0F38 = 2,
+    M0F3A = 3,
 }
 
 #[allow(dead_code)]
@@ -337,15 +374,62 @@ impl JitMemory {
         self.encode(op, Rex::REXW, ModRM::Digit(digit), rm, imm);
     }
 
+    /// Encoding: VEX (AVX), RVM / RM / MR operand order.
+    ///
+    /// VEX.L pp mmmmm W vvvv Op ModRM [SIB] [disp] [imm8]
+    ///
+    /// `reg` goes to ModRM:reg, `vvvv` to VEX.vvvv (pass register 0 when
+    /// the instruction has no such operand), `rm_op` to ModRM:r/m. The
+    /// two-byte form (C5) is used whenever it can express the instruction
+    /// (0F map, W = 0, no extended index / base register).
+    pub fn enc_vex(
+        &mut self,
+        pp: VexPrefix,
+        map: VexMap,
+        w: bool,
+        op: u8,
+        reg: Reg,
+        vvvv: Reg,
+        rm_op: Rm,
+        imm: Imm,
+    ) {
+        self.enc_vex_l(pp, map, w, false, op, reg, vvvv, rm_op, imm);
+    }
+
+    /// [`JitMemory::enc_vex`] with an explicit VEX.L (true = 256-bit).
+    pub fn enc_vex_l(
+        &mut self,
+        pp: VexPrefix,
+        map: VexMap,
+        w: bool,
+        l: bool,
+        op: u8,
+        reg: Reg,
+        vvvv: Reg,
+        rm_op: Rm,
+        imm: Imm,
+    ) {
+        assert!(vvvv.0 < 16);
+        let vex = Vex {
+            pp: pp as u8,
+            map: map as u8,
+            w,
+            l,
+            vvvv,
+        };
+        self.encode(&[op], Rex::Vex(vex), ModRM::Reg(reg), rm_op, imm);
+    }
+
     fn encode(&mut self, op: &[u8], rex: Rex, modrm_mode: ModRM, rm: Rm, imm: Imm) {
         let reg = match modrm_mode {
             ModRM::Digit(_) => Reg(0),
             ModRM::Reg(r) => r,
         };
-        let rex_fn = match rex {
-            Rex::REXW => JitMemory::rexw,
-            Rex::None => JitMemory::rex_none,
-            Rex::Byte => JitMemory::rex_none_byte,
+        let rex_fn = |jit: &mut JitMemory, reg: Reg, base: Reg, index: Reg, mode: Mode| match rex {
+            Rex::REXW => jit.rexw(reg, base, index, mode),
+            Rex::None => jit.rex_none(reg, base, index, mode),
+            Rex::Byte => jit.rex_none_byte(reg, base, index, mode),
+            Rex::Vex(vex) => jit.vex(vex, reg, base, index),
         };
         assert!(!reg.is_rip());
         if rm.base.is_rip() {
@@ -476,6 +560,29 @@ impl JitMemory {
         } else if reg.0 > 3 || (base.0 > 3 && mode == Mode::Reg) {
             self.rex(Reg(0), Reg(0), Reg(0), mode);
         };
+    }
+
+    /// VEX prefix
+    ///
+    /// ~~~~text
+    /// two-byte:   C5 | R vvvv L pp
+    /// three-byte: C4 | R X B mmmmm | W vvvv L pp
+    /// ~~~~
+    ///
+    /// R, X, B and vvvv are stored inverted.
+    fn vex(&mut self, vex: Vex, reg: Reg, base: Reg, index: Reg) {
+        let r = ((reg.0 & 0b1000) == 0) as u8;
+        let x = ((index.0 & 0b1000) == 0) as u8;
+        let b = ((base.0 & 0b1000) == 0) as u8;
+        let vlpp = (!vex.vvvv.0 & 0b1111) << 3 | (vex.l as u8) << 2 | vex.pp;
+        if vex.map == VexMap::M0F as u8 && !vex.w && x == 1 && b == 1 {
+            self.emitb(0xc5);
+            self.emitb(r << 7 | vlpp);
+        } else {
+            self.emitb(0xc4);
+            self.emitb(r << 7 | x << 6 | b << 5 | vex.map);
+            self.emitb((vex.w as u8) << 7 | vlpp);
+        }
     }
 
     fn rex(&mut self, reg: Reg, base: Reg, index: Reg, _mode: Mode) {
@@ -660,8 +767,12 @@ impl JitProtect {
         unsafe {
             protect(contents, PAGE_SIZE * 2, Protection::READ_WRITE_EXECUTE)
                 .expect("Mprotect failed.");
-            protect(contents.add(PAGE_SIZE * 2), PAGE_SIZE, Protection::READ_WRITE)
-                .expect("Mprotect failed.");
+            protect(
+                contents.add(PAGE_SIZE * 2),
+                PAGE_SIZE,
+                Protection::READ_WRITE,
+            )
+            .expect("Mprotect failed.");
         }
         (contents, unsafe { contents.add(PAGE_SIZE * 2) })
     }

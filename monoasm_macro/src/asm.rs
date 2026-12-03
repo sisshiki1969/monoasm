@@ -273,6 +273,88 @@ pub fn compile(inst: Inst) -> TokenStream {
             }
         }
 
+        Inst::Vmovq(op1, op2) => vmovq(op1, op2),
+        Inst::Vmovsd(op1, op2) => match (op1, op2) {
+            // VMOVSD xmm1, m64: VEX.LIG.F2.0F.WIG 10 /r
+            (XmOperand::Xmm(op1), op2 @ XmOperand::Ind(_)) => vex(
+                VexOp::new(3, 1, 0x10),
+                quote!(Reg::from(#op1)),
+                None,
+                quote!(#op2),
+                None,
+            ),
+            // VMOVSD m64, xmm1: VEX.LIG.F2.0F.WIG 11 /r
+            (op1 @ XmOperand::Ind(_), XmOperand::Xmm(op2)) => vex(
+                VexOp::new(3, 1, 0x11),
+                quote!(Reg::from(#op2)),
+                None,
+                quote!(#op1),
+                None,
+            ),
+            (op1, op2) => {
+                panic!("'VMOVSD {op1}, {op2}' does not exists. (use vmovaps for xmm, xmm)")
+            }
+        },
+        Inst::VexMov(load, store, op1, op2) => match (op1, op2) {
+            (XmOperand::Xmm(op1), XmOperand::Xmm(op2)) => {
+                let (d, s) = (quote!(Reg::from(__vex_dst)), quote!(Reg::from(__vex_src)));
+                let load = vex(load, d.clone(), None, quote!(Rm::reg(#s)), None);
+                let store = vex(store, s, None, quote!(Rm::reg(#d)), None);
+                reg_reg_mov(op1, op2, load, store)
+            }
+            (XmOperand::Xmm(op1), op2) => {
+                vex(load, quote!(Reg::from(#op1)), None, quote!(#op2), None)
+            }
+            (op1, XmOperand::Xmm(op2)) => {
+                vex(store, quote!(Reg::from(#op2)), None, quote!(#op1), None)
+            }
+            (op1, op2) => panic!("'VMOV {op1}, {op2}' does not exists."),
+        },
+        Inst::VexRvm(op, Xmm(op1), Xmm(op2), op3) => vex(
+            op,
+            quote!(Reg::from(#op1)),
+            Some(quote!(Reg::from(#op2))),
+            quote!(#op3),
+            None,
+        ),
+        Inst::VexRvmi(op, Xmm(op1), Xmm(op2), op3, ImmOperand(imm)) => vex(
+            op,
+            quote!(Reg::from(#op1)),
+            Some(quote!(Reg::from(#op2))),
+            quote!(#op3),
+            Some(imm),
+        ),
+        Inst::VexRm(op, Xmm(op1), op2) => {
+            vex(op, quote!(Reg::from(#op1)), None, quote!(#op2), None)
+        }
+        Inst::VexRmi(op, Xmm(op1), op2, ImmOperand(imm)) => {
+            vex(op, quote!(Reg::from(#op1)), None, quote!(#op2), Some(imm))
+        }
+        // VCVTSI2SD xmm1, xmm2, r/m64: VEX.LIG.F2.0F.W1 2A /r
+        Inst::Vcvtsi2sdq(Xmm(op1), Xmm(op2), op3) => vex(
+            VexOp {
+                w: true,
+                ..VexOp::new(3, 1, 0x2a)
+            },
+            quote!(Reg::from(#op1)),
+            Some(quote!(Reg::from(#op2))),
+            quote!(#op3),
+            None,
+        ),
+        // VCVTTSD2SI r64, xmm1/m64: VEX.LIG.F2.0F.W1 2C /r
+        Inst::Vcvttsd2siq(op1, op2) => vex(
+            VexOp {
+                w: true,
+                ..VexOp::new(3, 1, 0x2c)
+            },
+            quote!(#op1),
+            None,
+            quote!(#op2),
+            None,
+        ),
+        // VZEROUPPER: VEX.128.0F.WIG 77
+        Inst::Vzeroupper => quote!( jit.emit(&[0xc5, 0xf8, 0x77]); ),
+
         Inst::Pushq(op) => push_pop(0x50, (0xff, 6), op),
         Inst::Popq(op) => push_pop(0x58, (0x8f, 0), op),
 
@@ -439,6 +521,123 @@ fn movq(op1: MovOperand, op2: MovOperand) -> TokenStream {
         // RM
         (MovOperand::Reg(op1), op2) => quote!( jit.enc_rexw_mr(&[0x8b], #op1, #op2); ),
         (op1, op2) => unimplemented!("MOV {}, {}", op1, op2),
+    }
+}
+
+/// Emit a VEX-encoded instruction. `reg` (a `Reg`) goes to ModRM:reg,
+/// `vvvv` (a `Reg`, or none) to VEX.vvvv and `rm` (an `Rm`) to ModRM:r/m.
+fn vex(
+    op: VexOp,
+    reg: TokenStream,
+    vvvv: Option<TokenStream>,
+    rm: TokenStream,
+    imm: Option<TokenStream>,
+) -> TokenStream {
+    let VexOp { pp, map, w, op } = op;
+    let pp = match pp {
+        0 => quote!(VexPrefix::None),
+        1 => quote!(VexPrefix::P66),
+        2 => quote!(VexPrefix::PF3),
+        3 => quote!(VexPrefix::PF2),
+        _ => unreachable!(),
+    };
+    let map = match map {
+        1 => quote!(VexMap::M0F),
+        2 => quote!(VexMap::M0F38),
+        3 => quote!(VexMap::M0F3A),
+        _ => unreachable!(),
+    };
+    let vvvv = vvvv.unwrap_or_else(|| quote!(Reg::from(0)));
+    let imm = match imm {
+        Some(imm) => quote!(Imm::B((#imm) as i8)),
+        None => quote!(Imm::None),
+    };
+    quote! {
+        jit.enc_vex(#pp, #map, #w, #op, #reg, #vvvv, #rm, #imm);
+    }
+}
+
+/// A register-to-register move `dst <- src` that has both a load form
+/// (`dst` in ModRM:reg) and a store form (`src` in ModRM:reg). When only
+/// `src` is xmm8-15, the store form puts it in ModRM:reg, whose extension
+/// bit (R) the two-byte VEX prefix carries, and saves a byte (as GNU as
+/// does). `load` and `store` name the registers `__vex_dst` / `__vex_src`.
+fn reg_reg_mov(
+    dst: TokenStream,
+    src: TokenStream,
+    load: TokenStream,
+    store: TokenStream,
+) -> TokenStream {
+    quote! {
+        {
+            let (__vex_dst, __vex_src) = ((#dst) as u64, (#src) as u64);
+            if __vex_dst < 8 && __vex_src >= 8 {
+                #store
+            } else {
+                #load
+            }
+        }
+    }
+}
+
+fn vmovq(op1: MovOperand, op2: MovOperand) -> TokenStream {
+    match (op1, op2) {
+        // VMOVQ xmm1, r64: VEX.128.66.0F.W1 6E /r
+        (MovOperand::Xmm(op1), op2 @ MovOperand::Reg(_)) => vex(
+            VexOp {
+                w: true,
+                ..VexOp::new(1, 1, 0x6e)
+            },
+            quote!(Reg::from(#op1)),
+            None,
+            quote!(#op2),
+            None,
+        ),
+        (MovOperand::Xmm(op1), MovOperand::Xmm(op2)) => {
+            let load = vex(
+                VexOp::new(2, 1, 0x7e),
+                quote!(Reg::from(__vex_dst)),
+                None,
+                quote!(Rm::reg(Reg::from(__vex_src))),
+                None,
+            );
+            let store = vex(
+                VexOp::new(1, 1, 0xd6),
+                quote!(Reg::from(__vex_src)),
+                None,
+                quote!(Rm::reg(Reg::from(__vex_dst))),
+                None,
+            );
+            reg_reg_mov(op1, op2, load, store)
+        }
+        // VMOVQ xmm1, xmm2/m64: VEX.128.F3.0F.WIG 7E /r
+        (MovOperand::Xmm(op1), op2 @ MovOperand::Ind(_)) => vex(
+            VexOp::new(2, 1, 0x7e),
+            quote!(Reg::from(#op1)),
+            None,
+            quote!(#op2),
+            None,
+        ),
+        // VMOVQ r64, xmm1: VEX.128.66.0F.W1 7E /r
+        (op1 @ MovOperand::Reg(_), MovOperand::Xmm(op2)) => vex(
+            VexOp {
+                w: true,
+                ..VexOp::new(1, 1, 0x7e)
+            },
+            quote!(Reg::from(#op2)),
+            None,
+            quote!(#op1),
+            None,
+        ),
+        // VMOVQ m64, xmm1: VEX.128.66.0F.WIG D6 /r
+        (op1 @ MovOperand::Ind(_), MovOperand::Xmm(op2)) => vex(
+            VexOp::new(1, 1, 0xd6),
+            quote!(Reg::from(#op2)),
+            None,
+            quote!(#op1),
+            None,
+        ),
+        (op1, op2) => panic!("'VMOVQ {op1}, {op2}' does not exists."),
     }
 }
 
