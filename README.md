@@ -169,6 +169,24 @@ The assembly code is assembled in compile time, and embedded as a code generator
 - sqrtpd
 - sqrtsd
 
+### AVX (VEX-encoded) floating point operations
+
+The arithmetic forms take a separate destination: `vaddsd xmm0, xmm1, xmm2`
+computes `xmm0 = xmm1 + xmm2`, and the last source may be a memory operand.
+All are 128-bit (VEX.L = 0), so they leave the upper halves of the ymm
+registers zeroed and never cause an SSE/AVX transition penalty.
+
+- vmovq (xmm <-> xmm / r64 / m64)
+- vmovsd (xmm <-> m64)
+- vmovaps, vmovapd, vmovups, vmovupd
+- vaddsd, vsubsd, vmulsd, vdivsd, vminsd, vmaxsd, vsqrtsd
+- vaddpd, vsubpd, vmulpd, vdivpd
+- vandpd, vandnpd, vorpd, vxorpd, vandps, vorps, vxorps
+- vroundsd, vroundpd, vsqrtpd
+- vucomisd, vcomisd
+- vcvtsi2sdq, vcvttsd2siq
+- vzeroupper
+
 ### stack operations
 
 - pushq
