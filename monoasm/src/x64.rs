@@ -425,18 +425,12 @@ impl JitMemory {
             ModRM::Digit(_) => Reg(0),
             ModRM::Reg(r) => r,
         };
-        let rex_fn = |jit: &mut JitMemory, reg: Reg, base: Reg, index: Reg, mode: Mode| match rex {
-            Rex::REXW => jit.rexw(reg, base, index, mode),
-            Rex::None => jit.rex_none(reg, base, index, mode),
-            Rex::Byte => jit.rex_none_byte(reg, base, index, mode),
-            Rex::Vex(vex) => jit.vex(vex, reg, base, index),
-        };
         assert!(!reg.is_rip());
         if rm.base.is_rip() {
             // For rip, only indirect addressing with disp32 ([rip + disp32]) is allowed.
             // [rip] and [rip + disp8] are to be converted to [rip + disp32].
             let rm = Rm::rip_ind_from(rm);
-            rex_fn(self, reg, rm.base, Reg(0), rm.mode.clone());
+            self.prefix(rex, reg, rm.base, Reg(0), rm.mode.clone());
             self.emit(op);
             self.modrm(modrm_mode, Mode::Ind(Scale::None, Disp::None), rm.base);
             self.emit_disp_imm(rm.mode.disp(), imm);
@@ -449,7 +443,7 @@ impl JitMemory {
                         Scale::S1(scale, index) => (scale, index),
                     };
                     let base = rm.base;
-                    rex_fn(self, reg, base, index, rm.mode.clone());
+                    self.prefix(rex, reg, base, index, rm.mode.clone());
                     self.emit(op);
                     self.modrm(modrm_mode, rm.mode.clone(), base);
                     self.sib(scale, index, base);
@@ -460,7 +454,7 @@ impl JitMemory {
         } else if rm.mode.is_indirect_no_disp() && (rm.base.0 & 0b111) == 5 {
             // If mode == Ind and r/m == 5/13 (rbp/r13), use [rbp/r13 + 0(disp8)].
             let scale = rm.mode.scale();
-            rex_fn(self, reg, rm.base, scale.index(), rm.mode);
+            self.prefix(rex, reg, rm.base, scale.index(), rm.mode);
             let mode = Mode::Ind(scale, Disp::D8(0));
             self.emit(op);
             self.modrm(modrm_mode, mode.clone(), rm.base);
@@ -470,8 +464,8 @@ impl JitMemory {
             }
             self.emit_disp_imm(mode.disp(), imm);
         } else {
-            rex_fn(
-                self,
+            self.prefix(
+                rex,
                 reg,
                 rm.base,
                 match rm.mode.clone() {
@@ -560,6 +554,17 @@ impl JitMemory {
         } else if reg.0 > 3 || (base.0 > 3 && mode == Mode::Reg) {
             self.rex(Reg(0), Reg(0), Reg(0), mode);
         };
+    }
+
+    /// The REX or VEX prefix of an instruction.
+    #[inline(always)]
+    fn prefix(&mut self, rex: Rex, reg: Reg, base: Reg, index: Reg, mode: Mode) {
+        match rex {
+            Rex::REXW => self.rexw(reg, base, index, mode),
+            Rex::None => self.rex_none(reg, base, index, mode),
+            Rex::Byte => self.rex_none_byte(reg, base, index, mode),
+            Rex::Vex(vex) => self.vex(vex, reg, base, index),
+        }
     }
 
     /// VEX prefix
