@@ -108,6 +108,16 @@ pub enum Imm {
 }
 
 impl Imm {
+    /// An imm8 that the instruction reads as unsigned (a shift count, a
+    /// shuffle control) or as signed.
+    pub fn byte(imm: i64) -> Self {
+        assert!(
+            (-128..256).contains(&imm),
+            "The immediate {imm} does not fit in 8 bits."
+        );
+        Self::B(imm as i8)
+    }
+
     pub fn offset(&self) -> u8 {
         match self {
             Self::None => 0,

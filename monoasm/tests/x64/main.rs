@@ -13,5 +13,6 @@ mod minmaxsd;
 mod movups;
 mod roundpd;
 mod shift_dword;
+mod vector;
 mod vex;
 mod xorpd;

@@ -184,30 +184,32 @@ impl Register {
 ///
 ///  Floating pointer register(xmm).
 ///
+///  In a packed VEX instruction this is a ymm register when `VexOp::l`
+///  says so.
+///
 ///----------------------------------------------------------------------
 #[derive(Clone, Debug)]
 pub struct Xmm(pub TokenStream);
 
-fn parse_xmm(input: ParseStream, ident: &String) -> Result<TokenStream, Error> {
-    assert!(ident.starts_with("xmm"));
-    if ident.len() == 3 {
+/// The number of a vector register whose name, `ident`, has been read:
+/// `xmm3` or `xmm` before a parenthesized expression, and the same for ymm.
+pub fn parse_vreg(input: ParseStream, ident: &str) -> Result<TokenStream, Error> {
+    assert!(ident.starts_with("xmm") || ident.starts_with("ymm"));
+    let (kind, no) = ident.split_at(3);
+    if no.is_empty() {
         if input.peek(token::Paren) {
             let gr = input.parse::<Group>()?;
             Ok(gr.stream())
         } else {
             Err(input.error(format!(
-                "Expected xmm register number. e.g. xmm0 or xmm(0) actual:{}",
-                ident,
+                "Expected {kind} register number. e.g. {kind}0 or {kind}(0) actual:{ident}"
             )))
         }
-    } else if let Ok(no) = ident[3..].parse::<u8>() {
-        if no > 15 {
-            Err(input.error(format!("Invalid xmm register name. {}", ident)))
-        } else {
-            Ok(quote!(#no as u64))
-        }
     } else {
-        Err(input.error(format!("Invalid xmm register name. {}", ident)))
+        match no.parse::<u8>() {
+            Ok(no) if no <= 15 => Ok(quote!(#no as u64)),
+            _ => Err(input.error(format!("Invalid {kind} register name. {ident}"))),
+        }
     }
 }
 
@@ -216,7 +218,7 @@ impl Parse for Xmm {
         if input.peek(Ident) {
             let reg = input.parse::<Ident>()?.to_string();
             if reg.starts_with("xmm") {
-                Ok(Xmm(parse_xmm(input, &reg)?))
+                Ok(Xmm(parse_vreg(input, &reg)?))
             } else {
                 Err(input.error("Expected xmm register name."))
             }

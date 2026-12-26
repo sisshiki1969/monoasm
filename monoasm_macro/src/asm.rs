@@ -330,6 +330,52 @@ pub fn compile(inst: Inst) -> TokenStream {
         Inst::VexRmi(op, Xmm(op1), op2, ImmOperand(imm)) => {
             vex(op, quote!(Reg::from(#op1)), None, quote!(#op2), Some(imm))
         }
+        // The last source is in the upper half of an imm8 (/is4).
+        Inst::VexRvmr(op, Xmm(op1), Xmm(op2), op3, Xmm(op4)) => vex(
+            op,
+            quote!(Reg::from(#op1)),
+            Some(quote!(Reg::from(#op2))),
+            quote!(#op3),
+            Some(quote!(((#op4) as u64) << 4)),
+        ),
+        Inst::VexShiftImm(op, digit, Xmm(op1), op2, ImmOperand(imm)) => vex(
+            op,
+            quote!(Reg::from(#digit as u64)),
+            Some(quote!(Reg::from(#op1))),
+            quote!(#op2),
+            Some(imm),
+        ),
+        Inst::VexMovmsk(op, op1, op2) => vex(op, quote!(#op1), None, quote!(#op2), None),
+        Inst::Vmovd(op1, op2) => vmovd(op1, op2),
+        Inst::Vpextr(op, op1, Xmm(op2), ImmOperand(imm)) => {
+            vex(op, quote!(Reg::from(#op2)), None, quote!(#op1), Some(imm))
+        }
+        Inst::Vpextrw(op1, op2, ImmOperand(imm)) => match op1 {
+            // VPEXTRW r32, xmm1, imm8: VEX.128.66.0F.W0 C5 /r ib
+            RmOperand::Reg(op1) => vex(
+                VexOp::new(1, 1, 0xc5),
+                quote!(#op1),
+                None,
+                quote!(#op2),
+                Some(imm),
+            ),
+            // VPEXTRW m16, xmm1, imm8: VEX.128.66.0F3A.W0 15 /r ib
+            RmOperand::Ind(op1) => {
+                let Xmm(op2) = op2;
+                let op = VexOp::new(1, 3, 0x15);
+                vex(op, quote!(Reg::from(#op2)), None, quote!(#op1), Some(imm))
+            }
+        },
+        Inst::Vpinsr(op, Xmm(op1), Xmm(op2), op3, ImmOperand(imm)) => vex(
+            op,
+            quote!(Reg::from(#op1)),
+            Some(quote!(Reg::from(#op2))),
+            quote!(#op3),
+            Some(imm),
+        ),
+        Inst::Vextracti128(op, op1, Xmm(op2), ImmOperand(imm)) => {
+            vex(op, quote!(Reg::from(#op2)), None, quote!(#op1), Some(imm))
+        }
         // VCVTSI2SD xmm1, xmm2, r/m64: VEX.LIG.F2.0F.W1 2A /r
         Inst::Vcvtsi2sdq(Xmm(op1), Xmm(op2), op3) => vex(
             VexOp {
@@ -533,7 +579,7 @@ fn vex(
     rm: TokenStream,
     imm: Option<TokenStream>,
 ) -> TokenStream {
-    let VexOp { pp, map, w, op } = op;
+    let VexOp { pp, map, w, l, op } = op;
     let pp = match pp {
         0 => quote!(VexPrefix::None),
         1 => quote!(VexPrefix::P66),
@@ -549,11 +595,17 @@ fn vex(
     };
     let vvvv = vvvv.unwrap_or_else(|| quote!(Reg::from(0)));
     let imm = match imm {
-        Some(imm) => quote!(Imm::B((#imm) as i8)),
+        Some(imm) => quote!(Imm::byte((#imm) as i64)),
         None => quote!(Imm::None),
     };
-    quote! {
-        jit.enc_vex(#pp, #map, #w, #op, #reg, #vvvv, #rm, #imm);
+    if l == Some(true) {
+        quote! {
+            jit.enc_vex_l(#pp, #map, #w, true, #op, #reg, #vvvv, #rm, #imm);
+        }
+    } else {
+        quote! {
+            jit.enc_vex(#pp, #map, #w, #op, #reg, #vvvv, #rm, #imm);
+        }
     }
 }
 
@@ -638,6 +690,28 @@ fn vmovq(op1: MovOperand, op2: MovOperand) -> TokenStream {
             None,
         ),
         (op1, op2) => panic!("'VMOVQ {op1}, {op2}' does not exists."),
+    }
+}
+
+fn vmovd(op1: MovOperand, op2: MovOperand) -> TokenStream {
+    match (op1, op2) {
+        // VMOVD xmm1, r/m32: VEX.128.66.0F.W0 6E /r
+        (MovOperand::Xmm(op1), op2 @ (MovOperand::Reg(_) | MovOperand::Ind(_))) => vex(
+            VexOp::new(1, 1, 0x6e),
+            quote!(Reg::from(#op1)),
+            None,
+            quote!(#op2),
+            None,
+        ),
+        // VMOVD r/m32, xmm1: VEX.128.66.0F.W0 7E /r
+        (op1 @ (MovOperand::Reg(_) | MovOperand::Ind(_)), MovOperand::Xmm(op2)) => vex(
+            VexOp::new(1, 1, 0x7e),
+            quote!(Reg::from(#op2)),
+            None,
+            quote!(#op1),
+            None,
+        ),
+        (op1, op2) => panic!("'VMOVD {op1}, {op2}' does not exists."),
     }
 }
 
