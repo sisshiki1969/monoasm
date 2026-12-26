@@ -11,7 +11,7 @@ The assembly code is assembled in compile time, and embedded as a code generator
 
 |      addressing mode       |                       syntax                      |
 | :------------------------: | :-----------------------------------------------: |
-|      register direct       |         rax, R(_expr_), xmm0, xmm(_expr_)         |
+|      register direct       | rax, R(_expr_), xmm0, xmm(_expr_), ymm0, ymm(_expr_) |
 |          indirect          |                 [rax], [R(_expr_)]                |
 | indirect with displacement |   [rax + 100], [rax + (_expr_)], [rip + _label_]  |
 |    scaled index indirect   | [rax + rdi], [rax + rdi * 4], [rax + rdi * 2 - 5] |
@@ -173,8 +173,14 @@ The assembly code is assembled in compile time, and embedded as a code generator
 
 The arithmetic forms take a separate destination: `vaddsd xmm0, xmm1, xmm2`
 computes `xmm0 = xmm1 + xmm2`, and the last source may be a memory operand.
-All are 128-bit (VEX.L = 0), so they leave the upper halves of the ymm
-registers zeroed and never cause an SSE/AVX transition penalty.
+With xmm registers they are 128-bit (VEX.L = 0), so they leave the upper
+halves of the ymm registers zeroed and never cause an SSE/AVX transition
+penalty.
+
+The packed ones (`...pd` / `...ps`) take ymm registers as well (256-bit).
+Code that wrote a ymm register should run `vzeroupper` before it goes on to
+code that may use legacy SSE instructions, such as a call to a Rust function
+or a `ret` to one: those are slower while the upper halves are in use.
 
 - vmovq (xmm <-> xmm / r64 / m64)
 - vmovsd (xmm <-> m64)
@@ -183,9 +189,50 @@ registers zeroed and never cause an SSE/AVX transition penalty.
 - vaddpd, vsubpd, vmulpd, vdivpd
 - vandpd, vandnpd, vorpd, vxorpd, vandps, vorps, vxorps
 - vroundsd, vroundpd, vsqrtpd
+- vmovmskps, vmovmskpd
 - vucomisd, vcomisd
 - vcvtsi2sdq, vcvttsd2siq
 - vzeroupper
+
+### AVX / AVX2 packed integer operations
+
+The registers of an instruction are all xmm (128-bit) or all ymm (256-bit)
+ones. Only the count of a shift, the source of a broadcast or widening move,
+and the 128-bit half of `vinserti128` / `vextracti128` are xmm registers in
+either form. The last source may be a memory operand, which needs no
+alignment (`vmovdqa`, `vmovaps` and `vmovapd` do need it).
+
+The ymm forms need AVX2 (`vmovdqa`, `vmovdqu` and `vptest`: AVX), and so do
+the xmm forms of the instructions marked with \*. monoasm does not look at
+the CPU.
+
+- moves: vmovdqa, vmovdqu
+- logic: vpand, vpandn, vpor, vpxor, vptest
+- comparison: vpcmpeq{b,w,d,q}, vpcmpgt{b,w,d,q}
+- arithmetic: vpadd{b,w,d,q}, vpsub{b,w,d,q}, vpadds{b,w}, vpaddus{b,w},
+  vpsubs{b,w}, vpsubus{b,w}, vpmin{ub,uw,ud,sb,sw,sd},
+  vpmax{ub,uw,ud,sb,sw,sd}, vpavg{b,w}, vpabs{b,w,d}, vpmull{w,d}, vpmulhw,
+  vpmulhuw, vpmuludq, vpmaddwd, vpmaddubsw, vpsadbw
+- shift by an imm8 or an xmm register / m128: vpsll{w,d,q}, vpsrl{w,d,q},
+  vpsra{w,d}
+- shift by an imm8 number of bytes: vpslldq, vpsrldq
+- shift by a count per element: vpsllv{d,q}\*, vpsrlv{d,q}\*, vpsravd\*
+- shuffle: vpshufb, vpshufd, vpshufhw, vpshuflw, vpalignr,
+  vpunpckl{bw,wd,dq,qdq}, vpunpckh{bw,wd,dq,qdq}, vpacksswb, vpackssdw,
+  vpackuswb, vpackusdw
+- blend: vpblendvb, vpblendw, vpblendd\*
+- widening move: vpmovsx{bw,bd,bq,wd,wq,dq}, vpmovzx{bw,bd,bq,wd,wq,dq}
+- broadcast: vpbroadcast{b,w,d,q}\*
+- ymm only: vpermd, vpermq, vperm2i128, vinserti128, vextracti128,
+  vbroadcasti128
+
+To and from general registers, which are written by their 64-bit names
+(`vpmovmskb rax, xmm0`). All but `vpextrq` write 32 bits and zero the upper
+half of the register.
+
+- vpmovmskb (xmm / ymm)
+- vmovd (xmm <-> r32 / m32)
+- vpextr{b,w,d,q}, vpinsr{b,w,d,q} (xmm)
 
 ### stack operations
 
