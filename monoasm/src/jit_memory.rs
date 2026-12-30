@@ -149,8 +149,16 @@ pub struct MemPage {
     code_len: usize,
     /// The top pos of the current code block.
     code_block_top: Pos,
-    /// Code blocks. (start_pos, code_end, end_pos)
-    pub code_block: Vec<(Pos, Pos, Pos)>,
+    /// The code block the last [`JitMemory::finalize`] closed, as
+    /// `(start_pos, code_end, end_pos)`; `None` before the first one.
+    ///
+    /// Only the last block is kept. `finalize` runs for every stub and every
+    /// compilation and closes a block on every page, and the only readers
+    /// (`dump_code` and the embedder's disassembly listing) want the block
+    /// just emitted, so a history of them was memory that nothing read: one
+    /// 24-byte entry per page per `finalize`, megabytes in a long-running
+    /// process.
+    pub last_code_block: Option<(Pos, Pos, Pos)>,
     /// Low watermark of the byte range written since the last
     /// `set_executable()`. See [`MemPage::mark_dirty_pos`].
     dirty_lo: usize,
@@ -193,7 +201,7 @@ impl MemPage {
             data: vec![],
             code_len: 0usize,
             code_block_top: Pos(0),
-            code_block: vec![],
+            last_code_block: None,
             dirty_lo: usize::MAX,
             dirty_hi: 0,
         }
@@ -546,12 +554,14 @@ impl JitMemory {
             let start_pos = page.code_block_top;
             let code_end = page.counter;
             page.code_len = page.counter.0;
-            page.code_block.push((start_pos, code_end, Pos(0)));
+            page.last_code_block = Some((start_pos, code_end, Pos(0)));
         }
         self.resolve_constants();
         self.resolve_data();
         for page in &mut self.pages {
-            page.code_block.last_mut().unwrap().2 = page.counter;
+            if let Some(block) = &mut page.last_code_block {
+                block.2 = page.counter;
+            }
         }
         self.fill_relocs();
         for page in &mut self.pages {

@@ -676,7 +676,9 @@ impl JitMemory {
         use std::process::Command;
         let asm = self.as_slice();
         let mut file = tempfile::NamedTempFile::new()?;
-        let (start_pos, code_end, _end_pos) = self.code_block.last().unwrap();
+        let (start_pos, code_end, _end_pos) = self
+            .last_code_block
+            .expect("dump_code() before the first finalize()");
         file.write_all(&asm[start_pos.0..code_end.0]).unwrap();
 
         Command::new("objdump")
