@@ -30,3 +30,7 @@ path = "tests/arm64/main.rs"
 [[test]]
 name = "drop"
 path = "tests/drop.rs"
+
+[[test]]
+name = "code_block"
+path = "tests/code_block.rs"
